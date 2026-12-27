@@ -372,6 +372,42 @@ jobs:
           ./scripts/feeds install -a
 
       # =========================================================
+      # 4.2 修复 pon_userspace 的 Rust include 路径
+      #
+      #     airoha-ponctl / airoha-pon-daemons 的 Makefile 仍写
+      #       include $(TOPDIR)/feeds/pon_userspace/airoha-ponctl/rust/package.mk
+      #     该路径在新版 OpenWrt 已迁移，defconfig 扫包时会直接报
+      #       ".../airoha-ponctl/rust/package.mk: No such file or directory"
+      #     导致编译在 make defconfig 之前就中断。
+      #     统一改到实际存在的 rust-package.mk（优先 include/，其次
+      #     feeds/packages/lang/rust/），保证后续索引与 defconfig 正常。
+      # =========================================================
+      - name: Fix pon_userspace Rust include
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+          if [ -f include/rust-package.mk ]; then
+            INC='include $(INCLUDE_DIR)/rust-package.mk'
+          elif [ -f feeds/packages/lang/rust/rust-package.mk ]; then
+            INC='include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk'
+          else
+            echo "::error::找不到 rust-package.mk（include/ 与 feeds/packages/lang/rust/ 均无）"
+            exit 1
+          fi
+          echo "Rust include -> $INC"
+          FIXED=0
+          for mk in feeds/pon_userspace/airoha-ponctl/Makefile \
+                    feeds/pon_userspace/airoha-pon-daemons/Makefile; do
+            [ -f "$mk" ] || continue
+            sed -i -E "s#^[[:space:]]*include[[:space:]].*rust(/package\.mk|-package\.mk)#$INC#" "$mk"
+            echo "已修正 $mk"
+            grep -n 'rust-package.mk' "$mk"
+            FIXED=$((FIXED + 1))
+          done
+          if [ "$FIXED" -eq 0 ]; then
+            echo "::warning::未找到需修正的 pon_userspace Rust Makefile，请检查 feeds 目录结构"
+          fi
+
+      # =========================================================
       # 4.5 把 stock NPU 固件包从 target 的 DEFAULT_PACKAGES 里摘掉
       #
       #     airoha-en7581-npu-firmware 是 an7581 subtarget 的 DEFAULT_PACKAGE，
@@ -518,6 +554,21 @@ jobs:
           else
             echo "::error::找不到机型配置 ${CONFIG_FILE}"
             exit 1
+          fi
+
+          # =========================================================
+          # Rust 工具链：pon_userspace 的 airoha-ponctl / airoha-pon-daemons
+          # 依赖 Rust。若源码支持预编译 Rust 工具链，直接启用，省去现编
+          # rustc/cargo 的时间与源码下载风险；仅在符号存在时写入，避免
+          # 把无效符号带进 defconfig。
+          # =========================================================
+          if grep -q 'config RUST_TOOLCHAIN_PREBUILT' toolchain/Config.in 2>/dev/null; then
+            sed -i '/^CONFIG_RUST_TOOLCHAIN/d; /^# CONFIG_RUST_TOOLCHAIN/d' .config
+            echo 'CONFIG_RUST_TOOLCHAINOPTS=y' >> .config
+            echo 'CONFIG_RUST_TOOLCHAIN_PREBUILT=y' >> .config
+            echo "✅ 已启用预编译 Rust 工具链"
+          else
+            echo "::warning::toolchain/Config.in 无 RUST_TOOLCHAIN_PREBUILT，沿用源码默认 Rust 工具链配置"
           fi
 
       # =========================================================
@@ -1099,8 +1150,6 @@ jobs:
 
           if make -j"${JOBS}"; then
             echo "多线程编译成功"
-          elif make -j1; then
-            echo "单线程编译成功"
           elif make -j1 V=s; then
             echo "单线程详细日志编译成功"
           else
