@@ -387,6 +387,14 @@ jobs:
       #          libraries: libstd-<hash>.so" / "libgcc_s.so.1"
       #         给所有使用 rust-package.mk 的 pon_userspace 包在 DEPENDS 行尾
       #         追加 +libstd-rust +libgcc（只改同一行，不插新行）。
+      #     (c) 新版 rust-package.mk 默认给 cargo 加 --offline，而上游
+      #         airoha-pon-daemons / airoha-ponctl 既没有 .cargo/config.toml
+      #         也没有 vendor tarball，导致离线解析失败：
+      #           "error: no matching package named `aidl` / `aes` found
+      #            location searched: crates.io index"
+      #         在 include rust-package.mk 之后清空 CARGO_PKG_ARGS，
+      #         去掉 --offline，保留后续 rust-package.mk 追加的 --locked，
+      #         允许 cargo 在线按 Cargo.lock 拉取缺失 crate。
       # =========================================================
       - name: Fix pon_userspace Rust build rules
         run: |
@@ -430,6 +438,15 @@ jobs:
               echo "已在 DEPENDS 行补$ADD: $mk"
             else
               echo "依赖已完整: $mk"
+            fi
+            # rust-package.mk 默认 CARGO_PKG_ARGS 含 --offline，但上游包没有
+            # vendor tarball / .cargo/config.toml，离线解析会报
+            #   "no matching package named `aidl` / `aes` found"
+            # 在其 include 之后清空该变量，去掉 --offline；
+            # rust-package.mk 后续会按 RUST_PKG_LOCKED 追加 --locked。
+            if ! grep -q '^CARGO_PKG_ARGS' "$mk"; then
+              sed -i -E "/^[[:space:]]*include[[:space:]].*rust-package\.mk/a CARGO_PKG_ARGS:=" "$mk"
+              echo "已关闭 cargo --offline: $mk"
             fi
           done
           echo "===== 校验 pon_userspace Rust 包依赖 ====="
