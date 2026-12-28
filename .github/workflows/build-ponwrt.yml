@@ -1178,29 +1178,55 @@ jobs:
         if: env.BUILD_SCOPE != 'toolchain-only'
         run: |
           cd "$BUILD_ROOT/openwrt"
-          # 可用内存(MiB) / 2GiB 每 job，下限 1、上限 nproc
-          JOBS=$(awk -v p="$(nproc)" '/^MemAvailable:/{m=int($2/2097152)+1} END{print m<p?m:p}' /proc/meminfo)
+          # 可用内存(MiB) / 3GiB 每 job，下限 1、上限 4：
+          # Rust 包（libstd-rust / airoha-ponctl / airoha-pon-daemons）
+          # 在 cargo 链接阶段内存峰值很高，-j8 并发易被 runner 静默杀掉。
+          JOBS=$(awk -v p="$(nproc)" '/^MemAvailable:/{m=int($2/3145728)+1} END{print m<p?m:p}' /proc/meminfo)
           JOBS=$(( JOBS < 1 ? 1 : JOBS ))
+          JOBS=$(( JOBS > 4 ? 4 : JOBS ))
           echo "开始编译 (${JOBS} 线程) / 机型: ${PROFILE}"
           df -hT /
 
           set -o pipefail
-          SUMMARY_PAT='missing dependencies|error:|error\[|No such file|undefined reference|cannot find|Permission denied|Killed'
+          SUMMARY_PAT='missing dependencies|error:|error\[|No such file|undefined reference|cannot find|Permission denied|Killed|Error [0-9]|ERROR:|failed to build'
           if make -j"${JOBS}" 2>&1 | tee /tmp/ponwrt-build.log; then
             echo "多线程编译成功"
           else
             echo "::error::多线程编译失败，关键错误上下文："
             grep -nE -C 2 "$SUMMARY_PAT" /tmp/ponwrt-build.log | tail -n 60 || true
-            echo "===== 转单线程详细日志重试 ====="
-            if make -j1 V=s 2>&1 | tee /tmp/ponwrt-build-serial.log; then
-              echo "单线程详细日志编译成功"
-            else
-              echo "::error::单线程编译失败，关键错误上下文："
-              grep -nE -C 2 "$SUMMARY_PAT" /tmp/ponwrt-build-serial.log | tail -n 60 || true
-              grep -nE 'Error [0-9]' /tmp/ponwrt-build-serial.log | tail -n 10 || true
+            # 不做全量 make -j1 V=s 重编（会把已完成的包再刷一遍，耗时 1h+ 且日志长时间无输出）。
+            # 只针对日志中明确失败的 package 做单线程详细诊断，几秒内拿到真实原因。
+            FAILED_PKGS=$(grep -oE 'package/[^ ]+ failed to build' /tmp/ponwrt-build.log \
+                          | awk '{print $1}' | sort -u)
+            if [ -z "$FAILED_PKGS" ]; then
+              echo "::error::未能从日志提取失败包，打印日志末尾 80 行："
+              tail -n 80 /tmp/ponwrt-build.log
               echo "编译失败"
               exit 1
             fi
+            echo "===== 只诊断失败包: ${FAILED_PKGS} ====="
+            RETRY_OK=1
+            for pkg in $FAILED_PKGS; do
+              if make -j1 V=s "${pkg}/compile" 2>&1 | tee -a /tmp/ponwrt-build-serial.log; then
+                echo "诊断重试成功: ${pkg}"
+              else
+                RETRY_OK=0
+                echo "::error::失败包详细诊断 (${pkg})："
+                grep -nE -C 3 "$SUMMARY_PAT" /tmp/ponwrt-build-serial.log | tail -n 80 || true
+                tail -n 40 /tmp/ponwrt-build-serial.log
+              fi
+            done
+            if [ "$RETRY_OK" -eq 0 ]; then
+              echo "编译失败"
+              exit 1
+            fi
+            # 失败包单独重试已通过，继续把剩余目标编完
+            make -j"${JOBS}" 2>&1 | tee -a /tmp/ponwrt-build.log || {
+              echo "::error::续编失败，关键错误上下文："
+              grep -nE -C 2 "$SUMMARY_PAT" /tmp/ponwrt-build.log | tail -n 60 || true
+              echo "编译失败"
+              exit 1
+            }
           fi
 
           df -hT /
