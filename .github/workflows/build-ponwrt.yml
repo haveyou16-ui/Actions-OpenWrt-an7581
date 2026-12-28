@@ -379,11 +379,14 @@ jobs:
       #         该路径在新版 OpenWrt 已迁移，defconfig 扫包时会直接报
       #         ".../airoha-ponctl/rust/package.mk: No such file or directory"。
       #         统一改到实际存在的 rust-package.mk。
-      #     (b) Rust 编译出的二进制动态链接 libgcc_s.so.1，若 Package 定义里
-      #         未声明 +libgcc，打包阶段会报：
+      #     (b) 上游 feeds/pon_userspace 的 Makefile 仍用旧变量
+      #         DEPENDS:=$(RUST_ARCH_DEPENDS) +kmod-airoha-xpon，
+      #         而新版 rust-package.mk 的动态链接库依赖是 $(RUST_PKG_DEPENDS)
+      #         （含 +USE_RUST_TOOLCHAIN:libstd-rust）。因此打包校验会报：
       #         "Package airoha-ponctl is missing dependencies for the following
-      #          libraries: libgcc_s.so.1"
-      #         给所有使用 rust-package.mk 的 pon_userspace 包补 DEPENDS+=+libgcc。
+      #          libraries: libstd-<hash>.so" / "libgcc_s.so.1"
+      #         给所有使用 rust-package.mk 的 pon_userspace 包在 DEPENDS 行尾
+      #         追加 +libstd-rust +libgcc（只改同一行，不插新行）。
       # =========================================================
       - name: Fix pon_userspace Rust build rules
         run: |
@@ -410,18 +413,23 @@ jobs:
             echo "::warning::未找到需修正的 pon_userspace Rust Makefile，请检查 feeds 目录结构"
           fi
 
-          # Rust 二进制依赖 libgcc_s.so.1，补 +libgcc，避免打包校验失败。
+          # Rust 二进制动态链接 libstd-<hash>.so 与 libgcc_s.so.1，
+          # 上游 Makefile 只写了 $(RUST_ARCH_DEPENDS)，漏了 libstd-rust，
+          # 在 DEPENDS:= 行尾补齐，避免 apk 打包校验失败。
           # 只改已有的 DEPENDS:= 行，绝不插入新行 / 改动 endef 结构：
           # 之前在 endef 前插入 DEPENDS+=+libgcc 会导致
           #   "Makefile:64: *** recipe commences before first target. Stop."
           for mk in feeds/pon_userspace/*/Makefile; do
             [ -f "$mk" ] || continue
             grep -q 'rust-package.mk' "$mk" || continue
-            if grep -q '+libgcc' "$mk"; then
-              echo "已有 +libgcc: $mk"
+            ADD=''
+            grep -q '+libstd-rust' "$mk" || ADD="$ADD +libstd-rust"
+            grep -q '+libgcc' "$mk" || ADD="$ADD +libgcc"
+            if [ -n "$ADD" ]; then
+              sed -i -E "/^[[:space:]]*DEPENDS:=/s/\$/$ADD/" "$mk"
+              echo "已在 DEPENDS 行补$ADD: $mk"
             else
-              sed -i -E '/^[[:space:]]*DEPENDS:=/s/$/ +libgcc/' "$mk"
-              echo "已在 DEPENDS 行补 +libgcc: $mk"
+              echo "依赖已完整: $mk"
             fi
           done
           echo "===== 校验 pon_userspace Rust 包依赖 ====="
@@ -591,7 +599,10 @@ jobs:
             sed -i '/^CONFIG_RUST_TOOLCHAIN/d; /^# CONFIG_RUST_TOOLCHAIN/d' .config
             echo 'CONFIG_RUST_TOOLCHAINOPTS=y' >> .config
             echo 'CONFIG_RUST_TOOLCHAIN_PREBUILT=y' >> .config
-            echo "✅ 已启用预编译 Rust 工具链"
+            # 动态链接的 Rust 包运行时需要 libstd-<hash>.so，
+            # 显式选中以免 defconfig 漏掉该包导致 apk 打包校验失败
+            echo 'CONFIG_PACKAGE_libstd-rust=y' >> .config
+            echo "✅ 已启用预编译 Rust 工具链 + libstd-rust"
           else
             echo "::warning::toolchain/Config.in 无 RUST_TOOLCHAIN_PREBUILT，沿用源码默认 Rust 工具链配置"
           fi
