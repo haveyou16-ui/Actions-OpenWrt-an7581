@@ -372,17 +372,20 @@ jobs:
           ./scripts/feeds install -a
 
       # =========================================================
-      # 4.2 修复 pon_userspace 的 Rust include 路径
+      # 4.2 修复 pon_userspace 的 Rust 打包规则
       #
-      #     airoha-ponctl / airoha-pon-daemons 的 Makefile 仍写
-      #       include $(TOPDIR)/feeds/pon_userspace/airoha-ponctl/rust/package.mk
-      #     该路径在新版 OpenWrt 已迁移，defconfig 扫包时会直接报
-      #       ".../airoha-ponctl/rust/package.mk: No such file or directory"
-      #     导致编译在 make defconfig 之前就中断。
-      #     统一改到实际存在的 rust-package.mk（优先 include/，其次
-      #     feeds/packages/lang/rust/），保证后续索引与 defconfig 正常。
+      #     (a) airoha-ponctl / airoha-pon-daemons 的 Makefile 仍写
+      #         include $(TOPDIR)/feeds/pon_userspace/airoha-ponctl/rust/package.mk
+      #         该路径在新版 OpenWrt 已迁移，defconfig 扫包时会直接报
+      #         ".../airoha-ponctl/rust/package.mk: No such file or directory"。
+      #         统一改到实际存在的 rust-package.mk。
+      #     (b) Rust 编译出的二进制动态链接 libgcc_s.so.1，若 Package 定义里
+      #         未声明 +libgcc，打包阶段会报：
+      #         "Package airoha-ponctl is missing dependencies for the following
+      #          libraries: libgcc_s.so.1"
+      #         给所有使用 rust-package.mk 的 pon_userspace 包补 DEPENDS+=+libgcc。
       # =========================================================
-      - name: Fix pon_userspace Rust include
+      - name: Fix pon_userspace Rust build rules
         run: |
           cd "$BUILD_ROOT/openwrt"
           if [ -f include/rust-package.mk ]; then
@@ -406,6 +409,24 @@ jobs:
           if [ "$FIXED" -eq 0 ]; then
             echo "::warning::未找到需修正的 pon_userspace Rust Makefile，请检查 feeds 目录结构"
           fi
+
+          # Rust 二进制依赖 libgcc_s.so.1，补 +libgcc，避免打包校验失败
+          python3 -c '
+          import glob, re
+          for mk in sorted(glob.glob("feeds/pon_userspace/*/Makefile")):
+              s = open(mk, encoding="utf-8").read()
+              if "rust-package.mk" not in s:
+                  continue
+              def patch(m):
+                  blk = m.group(0)
+                  if "+libgcc" in blk:
+                      return blk
+                  return re.sub(r"(?m)^endef", "  DEPENDS+=+libgcc\nendef", blk, count=1)
+              ns = re.sub(r"(?ms)^define Package/[^\n]+\n.*?^endef", patch, s)
+              if ns != s:
+                  open(mk, "w", encoding="utf-8").write(ns)
+                  print("已补 +libgcc:", mk)
+          '
 
       # =========================================================
       # 4.5 把 stock NPU 固件包从 target 的 DEFAULT_PACKAGES 里摘掉
