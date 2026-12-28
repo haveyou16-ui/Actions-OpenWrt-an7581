@@ -410,23 +410,27 @@ jobs:
             echo "::warning::未找到需修正的 pon_userspace Rust Makefile，请检查 feeds 目录结构"
           fi
 
-          # Rust 二进制依赖 libgcc_s.so.1，补 +libgcc，避免打包校验失败
-          python3 -c '
-          import glob, re
-          for mk in sorted(glob.glob("feeds/pon_userspace/*/Makefile")):
-              s = open(mk, encoding="utf-8").read()
-              if "rust-package.mk" not in s:
-                  continue
-              def patch(m):
-                  blk = m.group(0)
-                  if "+libgcc" in blk:
-                      return blk
-                  return re.sub(r"(?m)^endef", "  DEPENDS+=+libgcc\nendef", blk, count=1)
-              ns = re.sub(r"(?ms)^define Package/[^\n]+\n.*?^endef", patch, s)
-              if ns != s:
-                  open(mk, "w", encoding="utf-8").write(ns)
-                  print("已补 +libgcc:", mk)
-          '
+          # Rust 二进制依赖 libgcc_s.so.1，补 +libgcc，避免打包校验失败。
+          # 只改已有的 DEPENDS:= 行，绝不插入新行 / 改动 endef 结构：
+          # 之前在 endef 前插入 DEPENDS+=+libgcc 会导致
+          #   "Makefile:64: *** recipe commences before first target. Stop."
+          for mk in feeds/pon_userspace/*/Makefile; do
+            [ -f "$mk" ] || continue
+            grep -q 'rust-package.mk' "$mk" || continue
+            if grep -q '+libgcc' "$mk"; then
+              echo "已有 +libgcc: $mk"
+            else
+              sed -i -E '/^[[:space:]]*DEPENDS:=/s/$/ +libgcc/' "$mk"
+              echo "已在 DEPENDS 行补 +libgcc: $mk"
+            fi
+          done
+          echo "===== 校验 pon_userspace Rust 包依赖 ====="
+          for mk in feeds/pon_userspace/*/Makefile; do
+            [ -f "$mk" ] || continue
+            grep -q 'rust-package.mk' "$mk" || continue
+            echo "--- $mk"
+            grep -n 'DEPENDS\|rust-package.mk' "$mk" | head -n 12
+          done
 
       # =========================================================
       # 4.5 把 stock NPU 固件包从 target 的 DEFAULT_PACKAGES 里摘掉
@@ -1169,13 +1173,23 @@ jobs:
           echo "开始编译 (${JOBS} 线程) / 机型: ${PROFILE}"
           df -hT /
 
-          if make -j"${JOBS}"; then
+          set -o pipefail
+          SUMMARY_PAT='missing dependencies|error:|error\[|No such file|undefined reference|cannot find|Permission denied|Killed'
+          if make -j"${JOBS}" 2>&1 | tee /tmp/ponwrt-build.log; then
             echo "多线程编译成功"
-          elif make -j1 V=s; then
-            echo "单线程详细日志编译成功"
           else
-            echo "编译失败"
-            exit 1
+            echo "::error::多线程编译失败，关键错误上下文："
+            grep -nE -C 2 "$SUMMARY_PAT" /tmp/ponwrt-build.log | tail -n 60 || true
+            echo "===== 转单线程详细日志重试 ====="
+            if make -j1 V=s 2>&1 | tee /tmp/ponwrt-build-serial.log; then
+              echo "单线程详细日志编译成功"
+            else
+              echo "::error::单线程编译失败，关键错误上下文："
+              grep -nE -C 2 "$SUMMARY_PAT" /tmp/ponwrt-build-serial.log | tail -n 60 || true
+              grep -nE 'Error [0-9]' /tmp/ponwrt-build-serial.log | tail -n 10 || true
+              echo "编译失败"
+              exit 1
+            fi
           fi
 
           df -hT /
